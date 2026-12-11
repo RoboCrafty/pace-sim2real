@@ -87,6 +87,21 @@ class CMAESOptimizer:
         self.sim_dof_pos_buffer[:, self.scores_counter, :] = sim_dof_pos
         self.scores_counter += 1
 
+    def tell_trajectory(self, sim_dof_pos, real_dof_pos):
+        """Score whole trajectories at once (batched simulators such as MuJoCo rollout).
+
+        Equivalent to calling :meth:`tell` for every time step.
+
+        Args:
+            sim_dof_pos: Simulated joint positions, shape (population, T, joints).
+            real_dof_pos: Measured joint positions, shape (T, joints).
+        """
+        steps = sim_dof_pos.shape[1]
+        error = sim_dof_pos - real_dof_pos.unsqueeze(0) - self.sim_params[:, self.bias_idx].unsqueeze(1)
+        self.scores += torch.sum(torch.square(error), dim=(1, 2))
+        self.sim_dof_pos_buffer[:, self.scores_counter:self.scores_counter + steps, :] = sim_dof_pos
+        self.scores_counter += steps
+
     def evolve(self):
         self.scores /= self.scores_counter
         self.scores_buffer[self.iteration_counter, :] = self.scores

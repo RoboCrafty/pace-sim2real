@@ -2,175 +2,134 @@
 # Author: Filip Bjelonic
 # Licensed under the Apache License 2.0
 
-"""Script to run an environment with zero action agent."""
+"""Record a chirp excitation of the joints and save it for ``fit.py``.
 
-"""Launch Isaac Sim Simulator first."""
+Two modes:
+
+* real robot (default): edit :class:`RobotInterface` below for your hardware (3 small methods), then run
+      python scripts/pace/data_collection.py --robot_name my_robot --joints j1 j2 ... --rate 400
+* synthetic data from a MuJoCo model with known "ground truth" actuator parameters (pipeline test):
+      python scripts/pace/data_collection.py --robot_name my_robot --sim_xml path/to/robot.xml
+
+Output: ``data/<robot_name>/chirp_data.pt`` with
+    ``time`` (T,), ``dof_pos`` (T, J) measured positions, ``des_dof_pos`` (T, J) commanded positions.
+
+Safety: start with a small ``--amplitude``, keep the robot supported (fixed base) and the e-stop in reach.
+"""
 
 import argparse
+import time
 
-from isaaclab.app import AppLauncher
-
-# add argparse arguments
-parser = argparse.ArgumentParser(description="Pace agent for Isaac Lab environments.")
-parser.add_argument("--num_envs", type=int, default=1, help="Number of environments to simulate.")
-parser.add_argument("--task", type=str, default="Isaac-Pace-Anymal-D-v0", help="Name of the task.")
-parser.add_argument("--min_frequency", type=float, default=0.1, help="Minimum frequency for the chirp signal in Hz.")
-parser.add_argument("--max_frequency", type=float, default=10.0, help="Maximum frequency for the chirp signal in Hz.")
-parser.add_argument("--duration", type=float, default=20.0, help="Duration of the chirp signal in seconds.")
-# append AppLauncher cli args
-AppLauncher.add_app_launcher_args(parser)
-# parse the arguments
-args_cli = parser.parse_args()
-
-# launch omniverse app
-app_launcher = AppLauncher(args_cli)
-simulation_app = app_launcher.app
-
-"""Rest everything follows."""
-
-import gymnasium as gym
+import numpy as np
 import torch
 
-import isaaclab_tasks  # noqa: F401
-from isaaclab_tasks.utils import parse_env_cfg
-from torch import pi
-
-import pace_sim2real.tasks  # noqa: F401
 from pace_sim2real.utils import project_root
 
 
-def main():
-    # parse configuration
-    env_cfg = parse_env_cfg(
-        args_cli.task, device=args_cli.device, num_envs=args_cli.num_envs
-    )
-    # create environment
-    env = gym.make(args_cli.task, cfg=env_cfg)
+class RobotInterface:
+    """Hardware interface. EDIT THIS CLASS for every robot (CAN, serial, ROS, vendor SDK, ...).
 
-    # print info (this is vectorized environment)
-    print(f"[INFO]: Gym observation space: {env.observation_space}")
-    print(f"[INFO]: Gym action space: {env.action_space}")
-    # reset environment
+    Joint order must match ``--joints``; positions are in radians.
+    """
 
-    articulation = env.unwrapped.scene["robot"]
+    def __init__(self, joint_names):
+        self.joint_names = joint_names
+        # TODO: connect to the robot / motor drivers here
 
-    joint_order = env_cfg.sim2real.joint_order
-    joint_ids = torch.tensor([articulation.joint_names.index(name) for name in joint_order], device=env.unwrapped.device)
+    def start(self):
+        """Enable the motors and switch them to position control (optional)."""
 
-    armature = torch.tensor([0.1] * len(joint_ids), device=env.unwrapped.device).unsqueeze(0)
-    damping = torch.tensor([4.5] * len(joint_ids), device=env.unwrapped.device).unsqueeze(0)
-    friction = torch.tensor([0.05] * len(joint_ids), device=env.unwrapped.device).unsqueeze(0)  # static friction
-    dynamic_friction = 0.5 * friction  # dynamic friction (must not exceed static friction)
-    bias = torch.tensor([0.05] * 12, device=env.unwrapped.device).unsqueeze(0)
-    time_lag = torch.tensor([[5]], dtype=torch.int, device=env.unwrapped.device)
-    env.reset()
+    def read_joint_positions(self) -> np.ndarray:
+        """Return the measured joint positions, shape (num_joints,)."""
+        raise NotImplementedError("Implement RobotInterface.read_joint_positions for your hardware.")
 
-    articulation.write_joint_armature_to_sim(armature, joint_ids=joint_ids, env_ids=torch.arange(len(armature)))
-    articulation.data.default_joint_armature[:, joint_ids] = armature
-    articulation.write_joint_viscous_friction_coefficient_to_sim(damping, joint_ids=joint_ids, env_ids=torch.arange(len(damping)))
-    articulation.data.default_joint_viscous_friction_coeff[:, joint_ids] = damping
-    # note: modeling pure coulomb friction if joint_friction = joint_dynamic_friction
-    articulation.write_joint_friction_coefficient_to_sim(friction, joint_ids=joint_ids, env_ids=torch.tensor([0]))
-    articulation.data.default_joint_friction_coeff[:, joint_ids] = friction
-    articulation.write_joint_dynamic_friction_coefficient_to_sim(dynamic_friction, joint_ids=joint_ids, env_ids=torch.tensor([0]))
-    articulation.data.default_joint_dynamic_friction_coeff[:, joint_ids] = dynamic_friction
-    drive_types = articulation.actuators.keys()
-    for drive_type in drive_types:
-        drive_indices = articulation.actuators[drive_type].joint_indices
-        if isinstance(drive_indices, slice):
-            all_idx = torch.arange(joint_ids.shape[0], device=joint_ids.device)
-            drive_indices = all_idx[drive_indices]
-        comparison_matrix = (joint_ids.unsqueeze(1) == drive_indices.unsqueeze(0))
-        drive_joint_idx = torch.argmax(comparison_matrix.int(), dim=0)
-        articulation.actuators[drive_type].update_time_lags(time_lag)
-        articulation.actuators[drive_type].update_encoder_bias(bias[:, drive_joint_idx])
-        articulation.actuators[drive_type].reset(torch.arange(env.unwrapped.num_envs))
+    def send_joint_targets(self, target_pos: np.ndarray) -> None:
+        """Send position targets, shape (num_joints,). The robot's PD gains must match fit.py's kp/kv."""
+        raise NotImplementedError("Implement RobotInterface.send_joint_targets for your hardware.")
 
-    data_dir = project_root() / "data" / env_cfg.sim2real.robot_name
+    def stop(self):
+        """Disable the motors / return to a safe state (optional)."""
 
-    # Create a chirp signal for each action dimension
 
-    duration = args_cli.duration  # seconds
-    sample_rate = 1 / env.unwrapped.sim.get_physics_dt()  # Hz
-    num_steps = int(duration * sample_rate)
-    t = torch.linspace(0, duration, steps=num_steps, device=env.unwrapped.device)
-    f0 = args_cli.min_frequency  # Hz
-    f1 = args_cli.max_frequency  # Hz
-
+def chirp_trajectory(center, amplitude, duration, rate, min_frequency, max_frequency):
+    """Linear chirp around ``center`` (num_joints,), returns time (T,) and targets (T, num_joints)."""
+    num_steps = int(duration * rate)
+    t = np.linspace(0.0, duration, num_steps, endpoint=False)
+    f0, f1 = min_frequency, max_frequency
     # Linear chirp: phase = 2*pi*(f0*t + (f1-f0)/(2*duration)*t^2)
-    phase = 2 * pi * (f0 * t + ((f1 - f0) / (2 * duration)) * t ** 2)
-    chirp_signal = torch.sin(phase)
+    phase = 2 * np.pi * (f0 * t + ((f1 - f0) / (2 * duration)) * t**2)
+    return t, center[None, :] + amplitude * np.sin(phase)[:, None]
 
-    trajectory = torch.zeros((num_steps, len(joint_ids)), device=env.unwrapped.device)
-    trajectory[:, :] = chirp_signal.unsqueeze(-1)
-    trajectory_directions = torch.tensor(
-        [1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
-        device=env.unwrapped.device
-    )
-    trajectory_bias = torch.tensor(
-        [0.0, 0.4, 0.8] * 4,
-        device=env.unwrapped.device
-    )
-    trajectory_scale = torch.tensor(
-        [0.25, 0.5, -2.0] * 4,
-        device=env.unwrapped.device
-    )
-    trajectory[:, joint_ids] = (trajectory[:, joint_ids] + trajectory_bias.unsqueeze(0)) * trajectory_directions.unsqueeze(0) * trajectory_scale.unsqueeze(0)
 
-    articulation.write_joint_position_to_sim(trajectory[0, :].unsqueeze(0) + bias[0, joint_ids])
-    articulation.write_joint_velocity_to_sim(torch.zeros((1, len(joint_ids)), device=env.unwrapped.device))
+def record_real(robot, targets, rate):
+    """Play the targets at ``rate`` Hz and record the measured positions (read before each command)."""
+    dof_pos = np.zeros_like(targets)
+    robot.start()
+    try:
+        t_start = time.perf_counter()
+        for k in range(targets.shape[0]):
+            while time.perf_counter() < t_start + k / rate:
+                pass  # busy-wait for accurate timing
+            dof_pos[k] = robot.read_joint_positions()
+            robot.send_joint_targets(targets[k])
+            if k % int(rate) == 0:
+                print(f"[INFO]: {k / rate:.1f} / {targets.shape[0] / rate:.1f} s")
+    finally:
+        robot.stop()
+    return dof_pos
 
-    counter = 0
-    # simulate environment
-    dof_pos_buffer = torch.zeros(num_steps, len(joint_ids), device=env.unwrapped.device)
-    dof_target_pos_buffer = torch.zeros(num_steps, len(joint_ids), device=env.unwrapped.device)
-    time_data = t
-    while simulation_app.is_running():
-        # run everything in inference mode
-        with torch.inference_mode():
-            # compute actions
-            dof_pos_buffer[counter, :] = env.unwrapped.scene.articulations["robot"].data.joint_pos[0, joint_ids] - bias[0]
-            actions = torch.zeros(env.action_space.shape, device=env.unwrapped.device)
-            actions = trajectory[counter % num_steps, :].unsqueeze(0).repeat(env.unwrapped.num_envs, 1)
-            # apply actions
-            obs, _, _, _, _ = env.step(actions)
-            dof_target_pos_buffer[counter, :] = env.unwrapped.scene.articulations["robot"]._data.joint_pos_target[0, joint_ids]
-            counter += 1
-            if counter % 400 == 0:
-                print(f"[INFO]: Step {counter/sample_rate} seconds")
-            if counter >= num_steps:
-                break
 
-    # close the simulator
-    env.close()
+def record_sim(args, joint_order, center, duration):
+    """Synthetic recording: MuJoCo model with known actuator parameters (used to test the pipeline)."""
+    from pace_sim2real.mujoco_backend import MujocoPaceSim
 
-    from time import sleep
-    sleep(1)  # wait a bit for everything to settle
+    sim = MujocoPaceSim(args.sim_xml, joint_order, population=1, max_delay_steps=10)
+    rate = 1.0 / sim.dt
+    t, targets = chirp_trajectory(center, args.amplitude, duration, rate, args.min_frequency, args.max_frequency)
+    num_joints = len(joint_order)
+    # ground truth: armature, viscous friction, static friction, encoder bias, delay [steps]
+    truth = np.concatenate([np.full(num_joints, 0.1), np.full(num_joints, 1.0), np.full(num_joints, 0.05),
+                            np.full(num_joints, 0.05), [5.0]])[None, :]
+    sim.set_params(truth)
+    pos = sim.rollout(center, targets)[0]  # encoder frame, includes bias
+    return t, targets, pos - sim.bias[0]  # the real encoder reports the position without bias
 
-    (data_dir).mkdir(parents=True, exist_ok=True)
+
+def main():
+    parser = argparse.ArgumentParser(description="Chirp data collection for PACE.")
+    parser.add_argument("--robot_name", type=str, required=True, help="Output folder name in data/.")
+    parser.add_argument("--joints", type=str, nargs="+", default=None, help="Joint names (data order).")
+    parser.add_argument("--sim_xml", type=str, default=None, help="Generate synthetic data from this MuJoCo XML.")
+    parser.add_argument("--rate", type=float, default=400.0, help="Control/recording rate in Hz (real robot).")
+    parser.add_argument("--min_frequency", type=float, default=0.1, help="Chirp start frequency in Hz.")
+    parser.add_argument("--max_frequency", type=float, default=10.0, help="Chirp end frequency in Hz.")
+    parser.add_argument("--duration", type=float, default=20.0, help="Chirp duration in seconds.")
+    parser.add_argument("--amplitude", type=float, default=0.3, help="Chirp amplitude in rad (all joints).")
+    args = parser.parse_args()
+
+    if args.sim_xml:
+        from fit import actuated_joints
+
+        joint_order = args.joints or actuated_joints(args.sim_xml)
+        t, targets, dof_pos = record_sim(args, joint_order, np.zeros(len(joint_order)), args.duration)
+    else:
+        if not args.joints:
+            parser.error("--joints is required for a real robot.")
+        robot = RobotInterface(args.joints)
+        center = np.asarray(robot.read_joint_positions(), dtype=np.float64)  # chirp around the current pose
+        t, targets = chirp_trajectory(center, args.amplitude, args.duration, args.rate,
+                                      args.min_frequency, args.max_frequency)
+        dof_pos = record_real(robot, targets, args.rate)
+
+    data_dir = project_root() / "data" / args.robot_name
+    data_dir.mkdir(parents=True, exist_ok=True)
     torch.save({
-        "time": time_data.cpu(),
-        "dof_pos": dof_pos_buffer.cpu(),
-        "des_dof_pos": dof_target_pos_buffer.cpu(),
+        "time": torch.tensor(t, dtype=torch.float32),
+        "dof_pos": torch.tensor(dof_pos, dtype=torch.float32),
+        "des_dof_pos": torch.tensor(targets, dtype=torch.float32),
     }, data_dir / "chirp_data.pt")
-
-    import matplotlib.pyplot as plt
-
-    for i in range(len(joint_ids)):
-        plt.figure()
-        plt.plot(t.cpu().numpy(), dof_pos_buffer[:, i].cpu().numpy(), label=f"{joint_order[i]} pos")
-        plt.plot(t.cpu().numpy(), dof_target_pos_buffer[:, i].cpu().numpy(), label=f"{joint_order[i]} target", linestyle='dashed')
-        plt.title(f"Joint {joint_order[i]} Trajectory")
-        plt.xlabel("Time [s]")
-        plt.ylabel("Joint position [rad]")
-        plt.grid()
-        plt.legend()
-        plt.tight_layout()
-        plt.show()
+    print(f"[INFO]: Saved {data_dir / 'chirp_data.pt'}")
 
 
 if __name__ == "__main__":
-    # run the main function
     main()
-    # close sim app
-    simulation_app.close()

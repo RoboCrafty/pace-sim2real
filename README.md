@@ -66,6 +66,26 @@ These warnings are expected and indicate that certain physics properties (e.g. j
 
 ---
 
+## 🧩 MuJoCo (CPU) workflow — any robot, no Isaac required
+
+`scripts/pace/fit.py` and `scripts/pace/data_collection.py` run on plain MuJoCo (`pip install mujoco cmaes torch tensorboard matplotlib`, then `pip install -e source/pace_sim2real`). Isaac Lab is not needed.
+
+Requirements: a MuJoCo XML with one **position actuator** (`<position kp=.. kv=..>`) per identified joint and a fixed (or welded) base.
+
+```bash
+# 1. record a chirp on the real robot (edit RobotInterface in the script for your hardware) ...
+python scripts/pace/data_collection.py --robot_name my_robot --joints j1 j2 j3 --rate 400
+#    ... or generate synthetic data from the XML to test the pipeline
+python scripts/pace/data_collection.py --robot_name my_robot --sim_xml robot.xml
+
+# 2. identify armature, viscous/static friction, encoder bias and delay (all candidates run in one parallel CPU rollout)
+python scripts/pace/fit.py --xml robot.xml --robot_name my_robot
+```
+
+The best parameters are written to `logs/pace/<robot_name>/<timestamp>/identified.xml` (the encoder bias is printed, as it is a sensor offset). The delay uses MuJoCo's native actuator delay. MuJoCo has a single Coulomb friction term, so dynamic friction is not identified separately.
+
+---
+
 ## 📚 Documentation
 
 The full PACE documentation is available online:

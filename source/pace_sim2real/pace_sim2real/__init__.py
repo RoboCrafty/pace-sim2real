@@ -8,18 +8,19 @@ PACE: Precise Adaptation through Continuous Evolution
 Public Python API for the pace_sim2real package.
 """
 
-from .tasks.manager_based.pace.pace_sim2real_env_cfg import (
-    PaceSim2realEnvCfg,
-    PaceSim2realSceneCfg,
-    PaceCfg,
-)
-
-# Optimizer
+# Optimizer (simulator independent)
 from .optim import CMAESOptimizer
 
-__all__ = [
-    "PaceSim2realEnvCfg",
-    "PaceSim2realSceneCfg",
-    "PaceCfg",
-    "CMAESOptimizer"
-]
+__all__ = ["CMAESOptimizer"]
+
+# Isaac Lab task configs. Optional so that the MuJoCo workflow works without Isaac Lab installed.
+try:
+    from .tasks.manager_based.pace.pace_sim2real_env_cfg import (
+        PaceSim2realEnvCfg,
+        PaceSim2realSceneCfg,
+        PaceCfg,
+    )
+
+    __all__ += ["PaceSim2realEnvCfg", "PaceSim2realSceneCfg", "PaceCfg"]
+except ImportError:  # isaaclab not installed
+    pass
