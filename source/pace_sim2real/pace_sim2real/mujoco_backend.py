@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import copy
 import os
+import re
 
 import mujoco
 import numpy as np
@@ -160,5 +161,9 @@ class MujocoPaceSim:
             joint.frictionloss = params[2 * J + k]
             actuator = self._joint_to_actuator[name]
             actuator.delay = float(int(params[4 * J]) * self.dt)
+        xml = self.spec.to_xml()
+        # Newer MuJoCo serializes position actuators as <general input="pos" ...>. The `input` attribute is
+        # unknown to older MuJoCo versions (schema error), and is implied there, so drop it for portability.
+        xml = re.sub(r"(<general\b[^>]*?)\s+input=\"[^\"]*\"", r"\1", xml)
         with open(path, "w") as f:
-            f.write(self.spec.to_xml())
+            f.write(xml)
